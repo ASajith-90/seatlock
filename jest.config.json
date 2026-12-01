@@ -1,0 +1,15 @@
+{
+  "preset": "ts-jest",
+  "testEnvironment": "node",
+  "moduleNameMapper": {
+    "^@/(.*)$": "<rootDir>/src/$1"
+  },
+  "testPathPattern": "__tests__",
+  "globals": {
+    "ts-jest": {
+      "tsconfig": {
+        "module": "commonjs"
+      }
+    }
+  }
+}

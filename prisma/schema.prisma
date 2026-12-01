@@ -1,0 +1,99 @@
+// This is your Prisma schema file
+// Learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  passwordHash String
+  name         String
+  role         Role      @default(USER)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  events   Event[]
+  holds    Hold[]
+  bookings Booking[]
+
+  @@map("users")
+}
+
+enum Role {
+  USER
+  ORGANISER
+  ADMIN
+}
+
+model Event {
+  id          String   @id @default(cuid())
+  name        String
+  description String?
+  venue       String?
+  eventDate   DateTime?
+  capacity    Int
+  remaining   Int      // atomic counter - the source of truth
+  organiserId String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  organiser User      @relation(fields: [organiserId], references: [id])
+  holds     Hold[]
+  bookings  Booking[]
+
+  @@map("events")
+}
+
+model Hold {
+  id        String     @id @default(cuid())
+  userId    String
+  eventId   String
+  seats     Int
+  status    HoldStatus @default(ACTIVE)
+  expiresAt DateTime
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  user    User     @relation(fields: [userId], references: [id])
+  event   Event    @relation(fields: [eventId], references: [id])
+  booking Booking?
+
+  @@map("holds")
+}
+
+enum HoldStatus {
+  ACTIVE
+  CONFIRMED
+  CANCELLED
+  EXPIRED
+}
+
+model Booking {
+  id             String        @id @default(cuid())
+  userId         String
+  eventId        String
+  holdId         String        @unique
+  seats          Int
+  status         BookingStatus @default(CONFIRMED)
+  idempotencyKey String        @unique  // G3: idempotent confirm
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  user  User  @relation(fields: [userId], references: [id])
+  event Event @relation(fields: [eventId], references: [id])
+  hold  Hold  @relation(fields: [holdId], references: [id])
+
+  @@map("bookings")
+}
+
+enum BookingStatus {
+  CONFIRMED
+  CANCELLED
+}
