@@ -21,16 +21,17 @@ export async function DELETE(req: NextRequest, { params }: { params: { id: strin
       return err('You can only cancel your own bookings', 403);
     }
 
-    if (booking.status !== 'CONFIRMED') {
-      return err('Booking is already cancelled', 409);
-    }
-
-    // Cancel booking and return seats in one transaction (G5)
-    await prisma.$transaction(async (tx) => {
-      await tx.booking.update({
-        where: { id: params.id },
+    // Atomically transition CONFIRMED → CANCELLED inside transaction so concurrent cancels
+    // cannot double-restore seats (G5)
+    const txResult = await prisma.$transaction(async (tx) => {
+      const updated = await tx.booking.updateMany({
+        where: { id: params.id, userId: user.userId, status: 'CONFIRMED' },
         data: { status: 'CANCELLED' },
       });
+
+      if (updated.count === 0) {
+        return { cancelled: false as const };
+      }
 
       await tx.hold.update({
         where: { id: booking.holdId },
@@ -42,7 +43,13 @@ export async function DELETE(req: NextRequest, { params }: { params: { id: strin
         where: { id: booking.eventId },
         data: { remaining: { increment: booking.seats } },
       });
+
+      return { cancelled: true as const };
     });
+
+    if (!txResult.cancelled) {
+      return err('Booking is already cancelled', 409);
+    }
 
     return ok({ message: 'Booking cancelled. Seats returned to inventory.' });
   } catch (e) {

@@ -13,26 +13,35 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
     // Lazy sweep (G2)
     await sweepExpiredHolds();
 
-    const event = await prisma.event.findUnique({
-      where: { id: params.id },
-      include: {
-        organiser: { select: { id: true, name: true, email: true } },
+    // Read event and counts in a single RepeatableRead snapshot so stats reconcile (G5)
+    const snapshot = await prisma.$transaction(
+      async (tx) => {
+        const event = await tx.event.findUnique({
+          where: { id: params.id },
+          include: {
+            organiser: { select: { id: true, name: true, email: true } },
+          },
+        });
+        if (!event) return null;
+
+        const [activeHolds, confirmedBookings] = await Promise.all([
+          tx.hold.aggregate({
+            where: { eventId: params.id, status: 'ACTIVE' },
+            _sum: { seats: true },
+          }),
+          tx.booking.aggregate({
+            where: { eventId: params.id, status: 'CONFIRMED' },
+            _sum: { seats: true },
+          }),
+        ]);
+
+        return { event, activeHolds, confirmedBookings };
       },
-    });
+      { isolationLevel: 'RepeatableRead' }
+    );
 
-    if (!event) return err('Event not found', 404);
-
-    // Count active holds and confirmed bookings for transparency (G5)
-    const [activeHolds, confirmedBookings] = await Promise.all([
-      prisma.hold.aggregate({
-        where: { eventId: params.id, status: 'ACTIVE' },
-        _sum: { seats: true },
-      }),
-      prisma.booking.aggregate({
-        where: { eventId: params.id, status: 'CONFIRMED' },
-        _sum: { seats: true },
-      }),
-    ]);
+    if (!snapshot) return err('Event not found', 404);
+    const { event, activeHolds, confirmedBookings } = snapshot;
 
     return ok({
       ...event,

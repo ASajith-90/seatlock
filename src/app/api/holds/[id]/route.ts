@@ -21,23 +21,34 @@ export async function DELETE(req: NextRequest, { params }: { params: { id: strin
       return err('You can only cancel your own holds', 403);
     }
 
-    if (hold.status !== 'ACTIVE') {
-      return err(`Hold is already ${hold.status.toLowerCase()}`, 409);
-    }
-
-    // Cancel hold and return seats in one transaction
-    await prisma.$transaction(async (tx) => {
-      await tx.hold.update({
-        where: { id: params.id },
+    // Atomically transition ACTIVE → CANCELLED inside transaction so concurrent cancels
+    // cannot double-restore seats (G5)
+    const txResult = await prisma.$transaction(async (tx) => {
+      const updated = await tx.hold.updateMany({
+        where: { id: params.id, userId: user.userId, status: 'ACTIVE' },
         data: { status: 'CANCELLED' },
       });
+
+      if (updated.count === 0) {
+        const fresh = await tx.hold.findUnique({
+          where: { id: params.id },
+          select: { status: true },
+        });
+        return { cancelled: false as const, status: fresh?.status ?? hold.status };
+      }
 
       // Return the seats to inventory (G5)
       await tx.event.update({
         where: { id: hold.eventId },
         data: { remaining: { increment: hold.seats } },
       });
+
+      return { cancelled: true as const };
     });
+
+    if (!txResult.cancelled) {
+      return err(`Hold is already ${txResult.status.toLowerCase()}`, 409);
+    }
 
     return ok({ message: 'Hold cancelled. Seats returned to inventory.' });
   } catch (e) {
