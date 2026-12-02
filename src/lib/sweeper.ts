@@ -1,43 +1,42 @@
 /**
  * Expire stale holds — called on each read AND by the /api/cron/sweep endpoint.
- * Uses a raw UPDATE so the database handles the WHERE atomically.
+ * Uses a single atomic CTE inside a transaction so concurrent sweeps cannot
+ * double-credit seats or race against confirm/cancel transitions.
  *
  * Returns the number of holds that were expired.
  */
 import { prisma } from './prisma';
 
 export async function sweepExpiredHolds(): Promise<number> {
-  const now = new Date();
+  const expiredCount = await prisma.$transaction(async (tx) => {
+    const rows = await tx.$queryRaw<Array<{ expiredCount: number }>>`
+      WITH expired AS (
+        UPDATE "holds"
+        SET "status" = 'EXPIRED', "updatedAt" = (now() AT TIME ZONE 'UTC')
+        WHERE "status" = 'ACTIVE'
+          AND "expiresAt" < (now() AT TIME ZONE 'UTC')
+        RETURNING "id", "eventId", "seats"
+      ),
+      aggregated AS (
+        SELECT "eventId", SUM("seats")::int AS total_seats
+        FROM expired
+        GROUP BY "eventId"
+      ),
+      restored AS (
+        UPDATE "events" e
+        SET "remaining" = e."remaining" + a.total_seats,
+            "updatedAt" = (now() AT TIME ZONE 'UTC')
+        FROM aggregated a
+        WHERE e."id" = a."eventId"
+      )
+      SELECT COUNT(*)::int AS "expiredCount" FROM expired;
+    `;
 
-  // 1. Find expired-but-still-ACTIVE holds
-  const expiredHolds = await prisma.hold.findMany({
-    where: {
-      status: 'ACTIVE',
-      expiresAt: { lt: now },
-    },
-    select: { id: true, eventId: true, seats: true },
+    return rows[0]?.expiredCount ?? 0;
   });
 
-  if (expiredHolds.length === 0) return 0;
-
-  // 2. For each expired hold, restore seats to the event atomically
-  //    We do this in a transaction so inventory is always consistent.
-  await prisma.$transaction(async (tx) => {
-    for (const hold of expiredHolds) {
-      // Mark hold as EXPIRED
-      await tx.hold.update({
-        where: { id: hold.id },
-        data: { status: 'EXPIRED' },
-      });
-
-      // Return seats to the event (G5: books reconcile)
-      await tx.event.update({
-        where: { id: hold.eventId },
-        data: { remaining: { increment: hold.seats } },
-      });
-    }
-  });
-
-  console.log(`[sweep] Expired ${expiredHolds.length} hold(s), seats returned to inventory.`);
-  return expiredHolds.length;
+  if (expiredCount > 0) {
+    console.log(`[sweep] Expired ${expiredCount} hold(s), seats returned to inventory.`);
+  }
+  return expiredCount;
 }

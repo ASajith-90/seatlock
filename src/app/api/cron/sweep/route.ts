@@ -12,6 +12,10 @@ export async function GET(req: NextRequest) {
   const authHeader = req.headers.get('authorization');
   const cronSecret = process.env.CRON_SECRET;
 
+  if (process.env.NODE_ENV === 'production' && !cronSecret) {
+    return err('Unauthorized', 401);
+  }
+
   if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
     return err('Unauthorized', 401);
   }
