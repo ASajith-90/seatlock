@@ -77,6 +77,34 @@ export default function AppLayout({ children }: { children: ReactNode }) {
             </button>
           </div>
         </div>
+        {/* Mobile / narrow-viewport navigation links */}
+        <div className="flex md:hidden border-t border-gray-100 px-4 py-2 gap-2 overflow-x-auto">
+          {navItems.map((item) => (
+            <Link
+              key={item.href}
+              href={item.href}
+              className={`px-3 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap transition-colors ${
+                path.startsWith(item.href)
+                  ? 'bg-indigo-50 text-indigo-700'
+                  : 'text-gray-600 hover:text-gray-900 hover:bg-gray-100'
+              }`}
+            >
+              {item.label}
+            </Link>
+          ))}
+          {user?.role === 'ORGANISER' || user?.role === 'ADMIN' ? (
+            <Link
+              href="/events/new"
+              className={`px-3 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap transition-colors ${
+                path === '/events/new'
+                  ? 'bg-indigo-50 text-indigo-700'
+                  : 'text-gray-600 hover:text-gray-900 hover:bg-gray-100'
+              }`}
+            >
+              + Create Event
+            </Link>
+          ) : null}
+        </div>
       </nav>
       <main className="flex-1 max-w-6xl mx-auto w-full px-4 py-8">
         {children}

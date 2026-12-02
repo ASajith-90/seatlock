@@ -21,6 +21,7 @@ interface EventDetail {
 
 interface Hold {
   id: string;
+  eventId: string;
   seats: number;
   status: string;
   expiresAt: string;
@@ -80,10 +81,10 @@ export default function EventDetailPage({ params }: { params: { id: string } }) 
     if (!res.ok) return;
     const data = await res.json();
     const active = data.data.find(
-      (h: Hold) => h.status === 'ACTIVE' && !h.booking
+      (h: Hold) => h.eventId === params.id && h.status === 'ACTIVE' && !h.booking
     );
     setHold(active || null);
-  }, []);
+  }, [params.id]);
 
   useEffect(() => {
     fetchEvent();
@@ -132,15 +133,22 @@ export default function EventDetailPage({ params }: { params: { id: string } }) 
     setConfirmLoading(true);
     setMessage(null);
 
-    // Generate idempotency key once per session per hold
-    if (!idKeyRef.current) {
-      idKeyRef.current = `${hold.id}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    // Generate idempotency key once per hold and persist across refreshes
+    const storageKey = `seatlock:confirm:${hold.id}`;
+    let key = idKeyRef.current || sessionStorage.getItem(storageKey) || '';
+    if (!key) {
+      key =
+        typeof crypto !== 'undefined' && crypto.randomUUID
+          ? `${hold.id}-${crypto.randomUUID()}`
+          : `${hold.id}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     }
+    idKeyRef.current = key;
+    sessionStorage.setItem(storageKey, key);
 
     const res = await fetch('/api/bookings', {
       method: 'POST',
       headers: authHeader(),
-      body: JSON.stringify({ holdId: hold.id, idempotencyKey: idKeyRef.current }),
+      body: JSON.stringify({ holdId: hold.id, idempotencyKey: key }),
     });
     const data = await res.json();
     setConfirmLoading(false);
@@ -148,8 +156,12 @@ export default function EventDetailPage({ params }: { params: { id: string } }) 
     if (!res.ok) {
       setMessage({ type: 'error', text: data.error });
     } else {
+      sessionStorage.removeItem(storageKey);
+      idKeyRef.current = '';
+      setHold(null);
       setMessage({ type: 'success', text: 'Booking confirmed! 🎉' });
-      setTimeout(() => router.push('/my-bookings'), 1500);
+      await fetchEvent();
+      setTimeout(() => router.push('/my-bookings'), 1200);
     }
   };
 
@@ -233,12 +245,12 @@ export default function EventDetailPage({ params }: { params: { id: string } }) 
           <div className="space-y-4">
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-1">
-                Number of seats (max 10)
+                Number of seats
               </label>
               <input
                 type="number"
                 min={1}
-                max={Math.min(10, event.remaining)}
+                max={Math.max(1, event.remaining)}
                 value={seats}
                 onChange={(e) => setSeats(Number(e.target.value))}
                 className="input w-32"

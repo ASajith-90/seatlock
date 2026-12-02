@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 
 export default function NewEventPage() {
@@ -13,7 +13,22 @@ export default function NewEventPage() {
   });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [authorized, setAuthorized] = useState<boolean | null>(null);
   const router = useRouter();
+
+  useEffect(() => {
+    const raw = localStorage.getItem('user');
+    if (!raw) {
+      router.push('/');
+      return;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      setAuthorized(parsed.role === 'ORGANISER' || parsed.role === 'ADMIN');
+    } catch {
+      setAuthorized(false);
+    }
+  }, [router]);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -40,6 +55,30 @@ export default function NewEventPage() {
       router.push(`/events/${data.data.id}`);
     }
   };
+
+  if (authorized === null) {
+    return (
+      <div className="flex items-center justify-center h-64">
+        <div className="animate-spin w-8 h-8 border-4 border-indigo-600 border-t-transparent rounded-full" />
+      </div>
+    );
+  }
+
+  if (!authorized) {
+    return (
+      <div className="max-w-xl mx-auto">
+        <div className="card text-center space-y-4">
+          <h1 className="text-xl font-bold text-gray-900">Organiser Access Required</h1>
+          <p className="text-sm text-gray-600">
+            Only organiser accounts can create events. Sign up with an Organiser role to host an event.
+          </p>
+          <button onClick={() => router.push('/events')} className="btn-primary">
+            Back to Events
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="max-w-xl mx-auto">
