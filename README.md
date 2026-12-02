@@ -3,8 +3,8 @@
 > **Concurrency-safe event seat booking system.**  
 > No oversell, ever. Built for correctness under load, not just happy-path demos.
 
-[![Live Demo](https://img.shields.io/badge/Live-Demo-brightgreen)](https://seatlock.vercel.app)
-[![GitHub](https://img.shields.io/badge/GitHub-Repo-blue)](https://github.com/YOUR_USERNAME/seatlock)
+[![Live Demo](https://img.shields.io/badge/Live-Demo-brightgreen)](https://https://seatlock-t9nu.onrender.com)
+[![GitHub](https://img.shields.io/badge/GitHub-Repo-blue)](https://github.com/ASajith-90/seatlock)
 
 ---
 
@@ -95,7 +95,7 @@ seatlock/
 
 ```bash
 # 1. Clone
-git clone https://github.com/YOUR_USERNAME/seatlock
+git clone https://github.com/ASajith-90/seatlock
 cd seatlock
 
 # 2. Install dependencies
