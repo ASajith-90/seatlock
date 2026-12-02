@@ -65,6 +65,7 @@ model Hold {
   event   Event    @relation(fields: [eventId], references: [id])
   booking Booking?
 
+  @@index([status, expiresAt])
   @@map("holds")
 }
 
@@ -82,7 +83,7 @@ model Booking {
   holdId         String        @unique
   seats          Int
   status         BookingStatus @default(CONFIRMED)
-  idempotencyKey String        @unique  // G3: idempotent confirm
+  idempotencyKey String        // G3: scoped per user via @@unique([userId, idempotencyKey])
   createdAt      DateTime      @default(now())
   updatedAt      DateTime      @updatedAt
 
@@ -90,6 +91,7 @@ model Booking {
   event Event @relation(fields: [eventId], references: [id])
   hold  Hold  @relation(fields: [holdId], references: [id])
 
+  @@unique([userId, idempotencyKey])
   @@map("bookings")
 }
 
