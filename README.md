@@ -3,7 +3,7 @@
 > **Concurrency-safe event seat booking system.**  
 > No oversell, ever. Built for correctness under load, not just happy-path demos.
 
-[![Live Demo](https://img.shields.io/badge/Live-Demo-brightgreen)](https://https://seatlock-t9nu.onrender.com)
+[![Live Demo](https://img.shields.io/badge/Live-Demo-brightgreen)](https://seatlock-t9nu.onrender.com)
 [![GitHub](https://img.shields.io/badge/GitHub-Repo-blue)](https://github.com/ASajith-90/seatlock)
 
 ---
