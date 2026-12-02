@@ -1,34 +1,71 @@
 /**
- * Concurrency Tests — G1, G2, G3, G4, G5
+ * API-Route Concurrency & Guarantee Tests — G1, G2, G3, G4, G5
  *
- * These tests fire concurrent requests and verify database-level guarantees.
- * Run with: npm test
- *
- * Requires DATABASE_URL to be set.
+ * Exercises the actual Next.js API route handlers concurrently against PostgreSQL.
+ * Uses process.env.DATABASE_URL when provided, or boots an ephemeral PGlite
+ * PostgreSQL socket server with all SQL migrations applied when run standalone.
  */
 
-import { prisma } from '../src/lib/prisma';
+import fs from 'fs';
+import path from 'path';
+import { spawn, type ChildProcess } from 'child_process';
+import { describe, it, expect, beforeAll, afterAll } from '@jest/globals';
+import { NextRequest } from 'next/server';
+import bcrypt from 'bcryptjs';
+import type { PrismaClient } from '@prisma/client';
 
-// ─── Helpers ────────────────────────────────────────────────────────────────
+let prisma: PrismaClient;
+let pgliteProc: ChildProcess | null = null;
 
-async function createTestUser(email: string, role = 'USER') {
-  const bcrypt = require('bcryptjs');
-  return prisma.user.upsert({
+// Route handlers & helpers imported after DATABASE_URL is configured
+let signToken: typeof import('../src/lib/auth')['signToken'];
+let sweepExpiredHolds: typeof import('../src/lib/sweeper')['sweepExpiredHolds'];
+let eventsPost: typeof import('../src/app/api/events/route')['POST'];
+let eventGet: typeof import('../src/app/api/events/[id]/route')['GET'];
+let holdsPost: typeof import('../src/app/api/holds/route')['POST'];
+let holdDelete: typeof import('../src/app/api/holds/[id]/route')['DELETE'];
+let bookingsPost: typeof import('../src/app/api/bookings/route')['POST'];
+let bookingDelete: typeof import('../src/app/api/bookings/[id]/route')['DELETE'];
+
+function makeRequest(
+  urlPath: string,
+  method: string,
+  token: string,
+  body?: unknown
+): NextRequest {
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${token}`,
+  };
+  if (body !== undefined) {
+    headers['content-type'] = 'application/json';
+    return new NextRequest(`http://localhost:3000${urlPath}`, {
+      method,
+      headers,
+      body: JSON.stringify(body),
+    });
+  }
+  return new NextRequest(`http://localhost:3000${urlPath}`, { method, headers });
+}
+
+async function createTestUser(email: string, role: 'USER' | 'ORGANISER' = 'USER') {
+  const user = await prisma.user.upsert({
     where: { email },
     update: {},
     create: {
       email,
-      passwordHash: await bcrypt.hash('password', 10),
+      passwordHash: await bcrypt.hash('password123', 4),
       name: `Test ${email}`,
-      role: role as any,
+      role,
     },
   });
+  const token = await signToken({ userId: user.id, email: user.email, role: user.role });
+  return { user, token };
 }
 
 async function createEvent(organiserId: string, capacity: number) {
   return prisma.event.create({
     data: {
-      name: `Test Event ${Date.now()}`,
+      name: `Test Event ${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       capacity,
       remaining: capacity,
       organiserId,
@@ -36,242 +73,393 @@ async function createEvent(organiserId: string, capacity: number) {
   });
 }
 
-// ─── Setup / Teardown ────────────────────────────────────────────────────────
+async function startEphemeralPostgres(): Promise<{ connStr: string; proc: ChildProcess }> {
+  const migrations = ['001_init', '002_hardening_constraints'].map((dir) =>
+    fs.readFileSync(path.join(process.cwd(), 'prisma', 'migrations', dir, 'migration.sql'), 'utf8')
+  );
+
+  const serverScript = `
+    const { PGlite } = require('@electric-sql/pglite');
+    const { PGLiteSocketServer } = require('@electric-sql/pglite-socket');
+    (async () => {
+      const db = new PGlite();
+      await db.waitReady;
+      const migrations = JSON.parse(process.env.SEATLOCK_TEST_MIGRATIONS);
+      for (const sql of migrations) {
+        await db.exec(sql);
+      }
+      const server = new PGLiteSocketServer({ db, port: 0, host: '127.0.0.1', maxConnections: 32 });
+      await server.start();
+      process.stdout.write('READY:' + server.getServerConn() + '\\n');
+      process.stdin.resume();
+      const shutdown = async () => {
+        await server.stop();
+        await db.close();
+        process.exit(0);
+      };
+      process.on('SIGTERM', shutdown);
+      process.on('SIGINT', shutdown);
+      process.stdin.on('end', shutdown);
+    })().catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+  `;
+
+  const proc = spawn(process.execPath, ['-e', serverScript], {
+    env: { ...process.env, SEATLOCK_TEST_MIGRATIONS: JSON.stringify(migrations) },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const connStr = await new Promise<string>((resolve, reject) => {
+    let stdout = '';
+    let stderr = '';
+    proc.stdout?.on('data', (chunk) => {
+      stdout += chunk.toString();
+      const match = stdout.match(/READY:([^\r\n]+)/);
+      if (match) resolve(match[1].trim());
+    });
+    proc.stderr?.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    proc.once('exit', (code) => {
+      reject(new Error(`PGlite socket server exited early (${code}): ${stderr}`));
+    });
+  });
+
+  return { connStr, proc };
+}
 
 let organiser: Awaited<ReturnType<typeof createTestUser>>;
-let users: Awaited<ReturnType<typeof createTestUser>>[];
+let users: Array<Awaited<ReturnType<typeof createTestUser>>>;
 
 beforeAll(async () => {
-  organiser = await createTestUser('test-organiser@test.dev', 'ORGANISER');
+  process.env.JWT_SECRET = process.env.JWT_SECRET || 'seatlock-test-secret';
+
+  if (!process.env.DATABASE_URL) {
+    const started = await startEphemeralPostgres();
+    pgliteProc = started.proc;
+    process.env.DATABASE_URL = started.connStr.startsWith('postgres')
+      ? `${started.connStr}?sslmode=disable&connection_limit=5`
+      : `postgresql://postgres:postgres@${started.connStr}/postgres?sslmode=disable&connection_limit=5`;
+  }
+
+  ({ prisma } = await import('../src/lib/prisma'));
+  ({ signToken } = await import('../src/lib/auth'));
+  ({ sweepExpiredHolds } = await import('../src/lib/sweeper'));
+  ({ POST: eventsPost } = await import('../src/app/api/events/route'));
+  ({ GET: eventGet } = await import('../src/app/api/events/[id]/route'));
+  ({ POST: holdsPost } = await import('../src/app/api/holds/route'));
+  ({ DELETE: holdDelete } = await import('../src/app/api/holds/[id]/route'));
+  ({ POST: bookingsPost } = await import('../src/app/api/bookings/route'));
+  ({ DELETE: bookingDelete } = await import('../src/app/api/bookings/[id]/route'));
+
+  organiser = await createTestUser(`org-${Date.now()}@test.dev`, 'ORGANISER');
   users = await Promise.all(
-    Array.from({ length: 20 }, (_, i) => createTestUser(`user${i}@test.dev`))
+    Array.from({ length: 30 }, (_, i) => createTestUser(`user-${i}-${Date.now()}@test.dev`, 'USER'))
   );
-});
+}, 30_000);
 
 afterAll(async () => {
-  await prisma.$disconnect();
+  if (prisma) await prisma.$disconnect();
+  if (pgliteProc) {
+    pgliteProc.kill('SIGTERM');
+  }
 });
 
-// ─── G1: No Oversell ────────────────────────────────────────────────────────
-
-describe('G1 — No oversell under concurrent requests', () => {
-  it('should never allow active_holds + confirmed_bookings to exceed capacity', async () => {
+describe('G1 — No oversell under concurrent POST /api/holds requests', () => {
+  it('grants at most capacity seats across 30 concurrent single-seat requests', async () => {
     const CAPACITY = 5;
-    const CONCURRENT = 20; // 20 users race for 5 seats
+    const event = await createEvent(organiser.user.id, CAPACITY);
 
-    const event = await createEvent(organiser.id, CAPACITY);
-
-    // Fire 20 concurrent hold requests
-    const results = await Promise.allSettled(
-      users.slice(0, CONCURRENT).map(async (user) => {
-        const result = await prisma.$executeRaw`
-          UPDATE events
-          SET remaining = remaining - 1, "updatedAt" = now()
-          WHERE id = ${event.id}
-            AND remaining >= 1
-        `;
-        if (result === 0) throw new Error('No seats');
-
-        return prisma.hold.create({
-          data: {
-            userId: user.id,
-            eventId: event.id,
-            seats: 1,
-            status: 'ACTIVE',
-            expiresAt: new Date(Date.now() + 120_000),
-          },
-        });
-      })
+    const responses = await Promise.all(
+      users.map((u) =>
+        holdsPost(makeRequest('/api/holds', 'POST', u.token, { eventId: event.id, seats: 1 }))
+      )
     );
 
-    const succeeded = results.filter((r) => r.status === 'fulfilled').length;
-    const failed = results.filter((r) => r.status === 'rejected').length;
+    const statuses = responses.map((r) => r.status);
+    const created = statuses.filter((s) => s === 201).length;
+    const rejected = statuses.filter((s) => s === 409).length;
 
-    // Reload event from DB to check remaining
+    expect(created).toBe(CAPACITY);
+    expect(rejected).toBe(users.length - CAPACITY);
+
     const freshEvent = await prisma.event.findUnique({ where: { id: event.id } });
-
-    // Active holds in DB
-    const totalHeldSeats = await prisma.hold.aggregate({
+    const heldAgg = await prisma.hold.aggregate({
       where: { eventId: event.id, status: 'ACTIVE' },
       _sum: { seats: true },
     });
 
-    console.log(`G1: ${succeeded} succeeded, ${failed} failed, remaining=${freshEvent?.remaining}`);
-    console.log(`G1: Total held seats in DB = ${totalHeldSeats._sum.seats}`);
+    expect(freshEvent?.remaining).toBe(0);
+    expect(heldAgg._sum.seats).toBe(CAPACITY);
+  }, 30_000);
 
-    expect(succeeded).toBeLessThanOrEqual(CAPACITY);
-    expect(succeeded + (freshEvent?.remaining ?? 0)).toBe(CAPACITY);
-    expect(totalHeldSeats._sum.seats ?? 0).toBeLessThanOrEqual(CAPACITY);
-    expect((freshEvent?.remaining ?? 0)).toBeGreaterThanOrEqual(0);
+  it('prevents oversell on concurrent multi-seat requests and allows >10 seats', async () => {
+    const event = await createEvent(organiser.user.id, 15);
+
+    const bigHold = await holdsPost(
+      makeRequest('/api/holds', 'POST', users[0].token, { eventId: event.id, seats: 12 })
+    );
+    expect(bigHold.status).toBe(201);
+
+    // 10 concurrent users try to grab 2 seats each when only 3 remain
+    const races = await Promise.all(
+      users.slice(1, 11).map((u) =>
+        holdsPost(makeRequest('/api/holds', 'POST', u.token, { eventId: event.id, seats: 2 }))
+      )
+    );
+
+    expect(races.filter((r) => r.status === 201).length).toBe(1);
+    expect(races.filter((r) => r.status === 409).length).toBe(9);
+
+    const freshEvent = await prisma.event.findUnique({ where: { id: event.id } });
+    expect(freshEvent?.remaining).toBe(1);
   }, 30_000);
 });
 
-// ─── G2: Holds Release ───────────────────────────────────────────────────────
+describe('G2 — Holds release cleanly under concurrent sweeps', () => {
+  it('expires lapsed holds exactly once even when swept concurrently', async () => {
+    const event = await createEvent(organiser.user.id, 5);
 
-describe('G2 — Holds release seats when TTL lapses', () => {
-  it('should return seats to inventory after hold expires', async () => {
-    const event = await createEvent(organiser.id, 5);
-    const user = users[0];
-
-    // Place a hold with TTL already in the past
     const hold = await prisma.hold.create({
       data: {
-        userId: user.id,
+        userId: users[0].user.id,
         eventId: event.id,
-        seats: 3,
+        seats: 4,
         status: 'ACTIVE',
-        expiresAt: new Date(Date.now() - 1000), // already expired
+        expiresAt: new Date(Date.now() - 5_000),
       },
     });
-
-    // Decrement remaining to simulate hold was placed
     await prisma.event.update({
       where: { id: event.id },
-      data: { remaining: { decrement: 3 } },
+      data: { remaining: 1 },
     });
 
-    const { sweepExpiredHolds } = require('../src/lib/sweeper');
-    const swept = await sweepExpiredHolds();
+    const sweepResults = await Promise.all([
+      sweepExpiredHolds(),
+      sweepExpiredHolds(),
+      sweepExpiredHolds(),
+      eventGet(makeRequest(`/api/events/${event.id}`, 'GET', users[1].token), {
+        params: { id: event.id },
+      }),
+      eventGet(makeRequest(`/api/events/${event.id}`, 'GET', users[2].token), {
+        params: { id: event.id },
+      }),
+    ]);
 
-    expect(swept).toBeGreaterThan(0);
+    const totalSwept = (sweepResults.slice(0, 3) as number[]).reduce((a, b) => a + b, 0);
+    expect(totalSwept).toBeLessThanOrEqual(1);
 
     const freshEvent = await prisma.event.findUnique({ where: { id: event.id } });
     const freshHold = await prisma.hold.findUnique({ where: { id: hold.id } });
 
     expect(freshHold?.status).toBe('EXPIRED');
-    expect(freshEvent?.remaining).toBe(5); // seats returned
-  });
+    expect(freshEvent?.remaining).toBe(5);
+
+    const rebook = await holdsPost(
+      makeRequest('/api/holds', 'POST', users[3].token, { eventId: event.id, seats: 5 })
+    );
+    expect(rebook.status).toBe(201);
+  }, 30_000);
 });
 
-// ─── G3: Idempotent Confirm ──────────────────────────────────────────────────
+describe('G3 — Confirm is idempotent under concurrent retries', () => {
+  it('returns the exact same booking across 10 concurrent retries without 500s', async () => {
+    const event = await createEvent(organiser.user.id, 10);
+    const holdRes = await holdsPost(
+      makeRequest('/api/holds', 'POST', users[0].token, { eventId: event.id, seats: 2 })
+    );
+    const holdBody = await holdRes.json();
+    const holdId = holdBody.data.hold.id as string;
+    const idempotencyKey = `idem-${Date.now()}`;
 
-describe('G3 — Confirm is idempotent', () => {
-  it('should return the same booking for the same idempotency key', async () => {
-    const user = users[1];
-    const event = await createEvent(organiser.id, 10);
-    const idempotencyKey = `test-key-${Date.now()}`;
+    const responses = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        bookingsPost(makeRequest('/api/bookings', 'POST', users[0].token, { holdId, idempotencyKey }))
+      )
+    );
 
-    const hold = await prisma.hold.create({
-      data: {
-        userId: user.id,
-        eventId: event.id,
-        seats: 2,
-        status: 'ACTIVE',
-        expiresAt: new Date(Date.now() + 120_000),
-      },
-    });
-    await prisma.event.update({
-      where: { id: event.id },
-      data: { remaining: { decrement: 2 } },
-    });
+    const payloads = await Promise.all(responses.map((r) => r.json()));
+    for (let i = 0; i < responses.length; i++) {
+      expect([200, 201]).toContain(responses[i].status);
+      expect(payloads[i].success).toBe(true);
+    }
 
-    // First confirm
-    await prisma.hold.update({ where: { id: hold.id }, data: { status: 'CONFIRMED' } });
-    const booking1 = await prisma.booking.create({
-      data: {
-        userId: user.id,
-        eventId: event.id,
-        holdId: hold.id,
-        seats: 2,
-        status: 'CONFIRMED',
-        idempotencyKey,
-      },
-    });
+    const uniqueBookingIds = new Set(payloads.map((p) => p.data.booking.id));
+    expect(uniqueBookingIds.size).toBe(1);
 
-    // Second confirm with same key (simulates retry)
-    const booking2 = await prisma.booking.findUnique({ where: { idempotencyKey } });
-
-    expect(booking2).not.toBeNull();
-    expect(booking2?.id).toBe(booking1.id); // same booking, not a new one
-
-    // Verify only one booking exists for this hold
-    const count = await prisma.booking.count({ where: { holdId: hold.id } });
+    const count = await prisma.booking.count({ where: { holdId } });
     expect(count).toBe(1);
-  });
-});
 
-// ─── G4: Owner only ──────────────────────────────────────────────────────────
+    // Reusing the same idempotencyKey for a different hold must return 409
+    const hold2Res = await holdsPost(
+      makeRequest('/api/holds', 'POST', users[0].token, { eventId: event.id, seats: 1 })
+    );
+    const hold2Id = (await hold2Res.json()).data.hold.id as string;
+    const mismatchRes = await bookingsPost(
+      makeRequest('/api/bookings', 'POST', users[0].token, { holdId: hold2Id, idempotencyKey })
+    );
+    expect(mismatchRes.status).toBe(409);
+  }, 30_000);
 
-describe('G4 — Owner-only enforcement', () => {
-  it('should not allow user B to cancel user A hold at the DB level', async () => {
-    const userA = users[2];
-    const userB = users[3];
-    const event = await createEvent(organiser.id, 10);
-
+  it('rejects confirming an expired hold with 410 and returns its seats', async () => {
+    const event = await createEvent(organiser.user.id, 4);
     const hold = await prisma.hold.create({
       data: {
-        userId: userA.id,
-        eventId: event.id,
-        seats: 1,
-        status: 'ACTIVE',
-        expiresAt: new Date(Date.now() + 120_000),
-      },
-    });
-
-    // Simulate the server-side check: userId !== requesting user
-    const requestingUser = userB;
-    const isOwner = hold.userId === requestingUser.id;
-
-    expect(isOwner).toBe(false); // should be forbidden
-  });
-});
-
-// ─── G5: Books Reconcile ─────────────────────────────────────────────────────
-
-describe('G5 — Books reconcile: available = capacity - holds - bookings', () => {
-  it('should always reconcile the inventory correctly', async () => {
-    const event = await createEvent(organiser.id, 20);
-    const user = users[5];
-
-    // Place hold (3 seats)
-    await prisma.$executeRaw`
-      UPDATE events SET remaining = remaining - 3, "updatedAt" = now()
-      WHERE id = ${event.id} AND remaining >= 3
-    `;
-    const hold = await prisma.hold.create({
-      data: {
-        userId: user.id,
-        eventId: event.id,
-        seats: 3,
-        status: 'ACTIVE',
-        expiresAt: new Date(Date.now() + 120_000),
-      },
-    });
-
-    // Confirm hold (2 seats as booking)
-    await prisma.$executeRaw`
-      UPDATE events SET remaining = remaining - 2, "updatedAt" = now()
-      WHERE id = ${event.id} AND remaining >= 2
-    `;
-    await prisma.hold.create({
-      data: {
-        userId: users[6].id,
+        userId: users[4].user.id,
         eventId: event.id,
         seats: 2,
-        status: 'CONFIRMED',
-        expiresAt: new Date(Date.now() + 120_000),
+        status: 'ACTIVE',
+        expiresAt: new Date(Date.now() - 2_000),
       },
     });
+    await prisma.event.update({ where: { id: event.id }, data: { remaining: 2 } });
+
+    const res = await bookingsPost(
+      makeRequest('/api/bookings', 'POST', users[4].token, {
+        holdId: hold.id,
+        idempotencyKey: `expired-${Date.now()}`,
+      })
+    );
+    expect(res.status).toBe(410);
 
     const freshEvent = await prisma.event.findUnique({ where: { id: event.id } });
+    expect(freshEvent?.remaining).toBe(4);
+  });
+});
 
-    const [activeHolds, confirmedBookings] = await Promise.all([
-      prisma.hold.aggregate({
-        where: { eventId: event.id, status: 'ACTIVE' },
-        _sum: { seats: true },
-      }),
-      prisma.hold.aggregate({
-        where: { eventId: event.id, status: 'CONFIRMED' },
-        _sum: { seats: true },
-      }),
-    ]);
+describe('G4 — Server-side ownership and role enforcement', () => {
+  it('blocks User B from confirming, cancelling, or hijacking idempotency keys of User A', async () => {
+    const event = await createEvent(organiser.user.id, 10);
+    const userA = users[5];
+    const userB = users[6];
 
-    const activeSeats = activeHolds._sum.seats ?? 0;
-    const confirmedSeats = confirmedBookings._sum.seats ?? 0;
-    const remaining = freshEvent?.remaining ?? 0;
+    const holdRes = await holdsPost(
+      makeRequest('/api/holds', 'POST', userA.token, { eventId: event.id, seats: 2 })
+    );
+    const holdId = (await holdRes.json()).data.hold.id as string;
 
-    console.log(`G5: ${remaining} + ${activeSeats} + ${confirmedSeats} = ${remaining + activeSeats + confirmedSeats} / 20`);
+    // User B tries to cancel User A's hold
+    const cancelHoldByB = await holdDelete(
+      makeRequest(`/api/holds/${holdId}`, 'DELETE', userB.token),
+      { params: { id: holdId } }
+    );
+    expect(cancelHoldByB.status).toBe(403);
 
-    expect(remaining + activeSeats + confirmedSeats).toBe(20);
+    // User B tries to confirm User A's hold
+    const confirmByB = await bookingsPost(
+      makeRequest('/api/bookings', 'POST', userB.token, {
+        holdId,
+        idempotencyKey: `steal-${Date.now()}`,
+      })
+    );
+    expect(confirmByB.status).toBe(403);
+
+    // User A confirms with key K
+    const sharedKey = `shared-key-${Date.now()}`;
+    const confirmByA = await bookingsPost(
+      makeRequest('/api/bookings', 'POST', userA.token, { holdId, idempotencyKey: sharedKey })
+    );
+    expect(confirmByA.status).toBe(201);
+    const bookingId = (await confirmByA.json()).data.booking.id as string;
+
+    // User B tries to replay User A's idempotencyKey
+    const replayByB = await bookingsPost(
+      makeRequest('/api/bookings', 'POST', userB.token, { holdId, idempotencyKey: sharedKey })
+    );
+    expect(replayByB.status).toBe(403);
+
+    // User B tries to cancel User A's confirmed booking
+    const cancelBookingByB = await bookingDelete(
+      makeRequest(`/api/bookings/${bookingId}`, 'DELETE', userB.token),
+      { params: { id: bookingId } }
+    );
+    expect(cancelBookingByB.status).toBe(403);
+
+    // Non-organiser cannot create events
+    const createByUser = await eventsPost(
+      makeRequest('/api/events', 'POST', userB.token, { name: 'Forbidden Event', capacity: 10 })
+    );
+    expect(createByUser.status).toBe(403);
+  });
+});
+
+describe('G5 — Concurrent cancels & strict reconciliation + DB CHECK constraints', () => {
+  it('never double-restores seats on concurrent hold or booking cancellations', async () => {
+    const event = await createEvent(organiser.user.id, 10);
+
+    // 1. Place 3-seat hold and cancel 5 times concurrently
+    const hold1Res = await holdsPost(
+      makeRequest('/api/holds', 'POST', users[7].token, { eventId: event.id, seats: 3 })
+    );
+    const hold1Id = (await hold1Res.json()).data.hold.id as string;
+
+    const holdCancels = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        holdDelete(makeRequest(`/api/holds/${hold1Id}`, 'DELETE', users[7].token), {
+          params: { id: hold1Id },
+        })
+      )
+    );
+    expect(holdCancels.filter((r) => r.status === 200).length).toBe(1);
+    expect(holdCancels.filter((r) => r.status === 409).length).toBe(4);
+
+    // 2. Place 4-seat hold, confirm, and cancel booking 5 times concurrently
+    const hold2Res = await holdsPost(
+      makeRequest('/api/holds', 'POST', users[8].token, { eventId: event.id, seats: 4 })
+    );
+    const hold2Id = (await hold2Res.json()).data.hold.id as string;
+    const confirmRes = await bookingsPost(
+      makeRequest('/api/bookings', 'POST', users[8].token, {
+        holdId: hold2Id,
+        idempotencyKey: `cancel-race-${Date.now()}`,
+      })
+    );
+    const bookingId = (await confirmRes.json()).data.booking.id as string;
+
+    const bookingCancels = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        bookingDelete(makeRequest(`/api/bookings/${bookingId}`, 'DELETE', users[8].token), {
+          params: { id: bookingId },
+        })
+      )
+    );
+    expect(bookingCancels.filter((r) => r.status === 200).length).toBe(1);
+    expect(bookingCancels.filter((r) => r.status === 409).length).toBe(4);
+
+    // 3. Verify event stats reconcile exactly back to 10
+    const detailRes = await eventGet(
+      makeRequest(`/api/events/${event.id}`, 'GET', users[8].token),
+      { params: { id: event.id } }
+    );
+    const detail = await detailRes.json();
+    expect(detail.data.remaining).toBe(10);
+    expect(detail.data.stats.availableSeats).toBe(10);
+    expect(detail.data.stats.activeHoldSeats).toBe(0);
+    expect(detail.data.stats.confirmedSeats).toBe(0);
+    expect(detail.data.stats.reconciled).toBe(10);
+  });
+
+  it('rejects invalid seat quantities and enforces PostgreSQL CHECK bounds', async () => {
+    const event = await createEvent(organiser.user.id, 5);
+
+    for (const invalidSeats of [0, -2, 1.5]) {
+      const res = await holdsPost(
+        makeRequest('/api/holds', 'POST', users[9].token, {
+          eventId: event.id,
+          seats: invalidSeats,
+        })
+      );
+      expect(res.status).toBe(400);
+    }
+
+    await expect(
+      prisma.$executeRaw`UPDATE "events" SET "remaining" = -1 WHERE "id" = ${event.id}`
+    ).rejects.toThrow();
+
+    await expect(
+      prisma.$executeRaw`UPDATE "events" SET "remaining" = 999 WHERE "id" = ${event.id}`
+    ).rejects.toThrow();
   });
 });
