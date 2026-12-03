@@ -1,26 +1,26 @@
 # SeatLock 🎟️
 
 > **Concurrency-safe event seat booking system.**  
-> No oversell, ever. Built for correctness under load, not just happy-path demos.
+> No oversell, ever. Built for correctness under load, not happy-path demos.
 
-[![Live Demo](https://img.shields.io/badge/Live-Demo-brightgreen)](https://seatlock-t9nu.onrender.com)
-[![GitHub](https://img.shields.io/badge/GitHub-Repo-blue)](https://github.com/ASajith-90/seatlock)
+- **Live App (Render):** https://seatlock-t9nu.onrender.com
+- **Repository:** https://github.com/ASajith-90/seatlock
 
 ---
 
 ## What It Does
 
-SeatLock lets users book seats at limited-capacity events (concerts, workshops, buses). The hard part — handing out **exactly the seats that exist** when hundreds of people click at the same time — is solved at the **database level**, not with an `if` check in application code.
+SeatLock lets users sign up, create limited-capacity events, browse live seat availability, place short-lived seat holds (2-minute TTL), confirm holds idempotently into bookings, and cancel holds or confirmed bookings cleanly.
 
-### Core Guarantees
+### Core Guarantees (G1–G5)
 
 | Guarantee | Implementation |
 |---|---|
-| **G1 — No oversell** | Atomic `UPDATE events SET remaining = remaining - n WHERE remaining >= n` — 0 rows updated = seat taken |
-| **G2 — Holds self-expire** | `expiresAt` column; lazy sweep on every read + Vercel Cron every minute |
-| **G3 — Idempotent confirm** | `idempotencyKey` with `UNIQUE` DB constraint; pre-check + race-condition catch |
-| **G4 — Owners only** | Server-side `hold.userId !== req.user.userId` check in every mutation route |
-| **G5 — Books reconcile** | `available = capacity - active_holds_seats - confirmed_seats`, verified in `/api/events/:id` |
+| **G1 — No oversell** | Atomic `UPDATE "events" SET "remaining" = "remaining" - n WHERE "id" = $1 AND "remaining" >= n` inside `prisma.$transaction`, backed by PostgreSQL `CHECK ("remaining" >= 0 AND "remaining" <= "capacity")`. |
+| **G2 — Holds self-expire** | `expiresAt` column; single atomic CTE in `sweepExpiredHolds()` runs lazily on reads/holds and on `/api/cron/sweep` so expired holds never double-credit seats under concurrent sweeps. |
+| **G3 — Idempotent confirm** | Scoped `@@unique([userId, idempotencyKey])` constraint + atomic `updateMany` (`status = 'ACTIVE' AND expiresAt > now`) inside `$transaction` + `P2002` race catch returning the stored booking. |
+| **G4 — Owners only** | Server-side `userId` ownership check on every confirm, cancel hold, cancel booking, and scoped idempotency lookup (`403 Forbidden` on mismatch). |
+| **G5 — Books reconcile** | `available = capacity - active_holds - confirmed_bookings`; enforced by conditional `updateMany` transitions on cancels/confirms and read inside a `RepeatableRead` transaction on `GET /api/events/:id`. |
 
 ---
 
@@ -28,58 +28,50 @@ SeatLock lets users book seats at limited-capacity events (concerts, workshops, 
 
 | Layer | Technology |
 |---|---|
-| Framework | Next.js 14 (App Router, Server Components) |
-| Database | PostgreSQL (Neon — serverless, free tier) |
-| ORM | Prisma 5 |
-| Auth | JWT (jose) + bcrypt |
+| Framework | Next.js 14 (App Router, TypeScript) |
+| Database | PostgreSQL (Neon / Render Postgres) |
+| ORM & Migrations | Prisma 5 (`prisma/migrations`) |
+| Auth | JWT (`jose`) + `bcryptjs` |
 | Styling | Tailwind CSS |
-| Deployment | Vercel |
-| Tests | Jest + ts-jest |
+| Deployment | Render Web Service |
+| Tests | Jest + `ts-jest` + `@electric-sql/pglite-socket` |
 
 ---
 
 ## Project Structure
 
-```
+```text
 seatlock/
 ├── prisma/
-│   ├── schema.prisma          # DB schema (User, Event, Hold, Booking)
-│   ├── migrations/            # SQL migrations
-│   └── seed.ts                # Demo data seeder
+│   ├── schema.prisma                            # User, Event, Hold, Booking models
+│   ├── migrations/
+│   │   ├── migration_lock.toml
+│   │   ├── 001_init/migration.sql               # Core tables & foreign keys
+│   │   └── 002_hardening_constraints/           # Scoped idempotency + CHECK bounds + index
+│   │       └── migration.sql
+│   └── seed.ts                                  # Demo accounts & sample events
 ├── src/
 │   ├── app/
 │   │   ├── api/
-│   │   │   ├── auth/
-│   │   │   │   ├── login/route.ts
-│   │   │   │   └── signup/route.ts
-│   │   │   ├── events/
-│   │   │   │   ├── route.ts           # GET list, POST create
-│   │   │   │   └── [id]/route.ts      # GET detail, DELETE
-│   │   │   ├── holds/
-│   │   │   │   ├── route.ts           # POST place, GET list
-│   │   │   │   └── [id]/route.ts      # DELETE cancel
-│   │   │   ├── bookings/
-│   │   │   │   ├── route.ts           # POST confirm (idempotent), GET list
-│   │   │   │   └── [id]/route.ts      # DELETE cancel
-│   │   │   ├── me/route.ts            # GET user profile + all holds/bookings
-│   │   │   └── cron/sweep/route.ts    # GET sweep expired holds
-│   │   ├── (app)/
-│   │   │   ├── layout.tsx             # Navbar + auth guard
-│   │   │   ├── events/page.tsx        # Event listing with live availability
-│   │   │   ├── events/[id]/page.tsx   # Event detail + hold/confirm flow
-│   │   │   ├── events/new/page.tsx    # Create event (organiser only)
-│   │   │   └── my-bookings/page.tsx   # User's holds + bookings
-│   │   ├── page.tsx                   # Login / Sign up
-│   │   └── globals.css
+│   │   │   ├── auth/{login,signup}/route.ts
+│   │   │   ├── events/route.ts                  # GET list, POST create (ORGANISER/ADMIN)
+│   │   │   ├── events/[id]/route.ts             # GET detail (RepeatableRead G5 stats), DELETE
+│   │   │   ├── holds/route.ts                   # POST place hold (tx), GET my holds
+│   │   │   ├── holds/[id]/route.ts              # DELETE cancel hold (atomic guard)
+│   │   │   ├── bookings/route.ts                # POST confirm (idempotent), GET my bookings
+│   │   │   ├── bookings/[id]/route.ts           # DELETE cancel booking (atomic guard)
+│   │   │   ├── me/route.ts                      # GET profile + holds + bookings
+│   │   │   └── cron/sweep/route.ts              # GET background hold sweep
+│   │   ├── (app)/                               # Authenticated UI pages
+│   │   └── page.tsx                             # Login / Sign up
 │   └── lib/
-│       ├── prisma.ts          # Singleton Prisma client
-│       ├── auth.ts            # JWT sign/verify/getAuthUser
-│       ├── response.ts        # ok() / err() / handleError()
-│       └── sweeper.ts         # sweepExpiredHolds()
+│       ├── auth.ts                              # JWT sign/verify helpers
+│       ├── prisma.ts                            # Singleton Prisma client
+│       ├── response.ts                          # JSON response & error mapping
+│       └── sweeper.ts                           # Atomic CTE hold expiry sweeper
 ├── __tests__/
-│   └── concurrency.test.ts    # G1–G5 test suite
-├── PROMPTS.md                 # AI interaction log
-├── vercel.json                # Cron job config
+│   └── concurrency.test.ts                      # API-route concurrency & G1–G5 test suite
+├── PROMPTS.md                                   # Dated AI log with commit links
 └── README.md
 ```
 
@@ -89,67 +81,80 @@ seatlock/
 
 ### Prerequisites
 - Node.js ≥ 18
-- A PostgreSQL database (free: [neon.tech](https://neon.tech))
+- A PostgreSQL database (e.g., local PostgreSQL or [neon.tech](https://neon.tech))
 
-### Steps
+### Setup Steps
 
 ```bash
-# 1. Clone
-git clone https://github.com/ASajith-90/seatlock
+# 1. Clone the repository
+git clone https://github.com/ASajith-90/seatlock.git
 cd seatlock
 
 # 2. Install dependencies
 npm install
 
-# 3. Set environment variables
+# 3. Configure environment variables
 cp .env.example .env
-# Edit .env and set DATABASE_URL and JWT_SECRET
+# Set DATABASE_URL, JWT_SECRET, and CRON_SECRET inside .env
 
-# 4. Push schema to database
-npx prisma db push
+# 4. Apply SQL migrations
+npx prisma generate
+npx prisma migrate deploy
 
-# 5. Seed demo data (optional)
+# 5. (Optional) Seed demo accounts and events
 npm run db:seed
 
-# 6. Start dev server
+# 6. Start the development server
 npm run dev
 ```
 
-Open http://localhost:3000
+Open http://localhost:3000.
 
-**Demo login:**
-- Attendee: `user@seatlock.dev` / `password123`
-- Organiser: `organiser@seatlock.dev` / `password123`
-
-### Run Tests
-
-```bash
-npm test
-```
-
-Tests cover G1 (concurrent no-oversell), G2 (hold expiry), G3 (idempotency), G4 (owner check), G5 (books reconcile).
+**Demo credentials (if seeded):**
+- Attendee (`USER`): `user@seatlock.dev` / `password123`
+- Organiser (`ORGANISER`): `organiser@seatlock.dev` / `password123`
 
 ---
 
-## Deploy to Vercel
+## Run Tests
+
+The test suite in `__tests__/concurrency.test.ts` exercises the actual Next.js API route handlers concurrently (30 parallel hold requests, 10 concurrent idempotent confirm retries, concurrent expiry sweeps, parallel cancel races, cross-user ownership attacks, and PostgreSQL `CHECK` constraints):
 
 ```bash
-# 1. Install Vercel CLI
-npm i -g vercel
-
-# 2. Deploy
-vercel
-
-# 3. Set environment variables in Vercel dashboard:
-#    DATABASE_URL  — your Neon postgres URL
-#    JWT_SECRET    — any random string (use: openssl rand -hex 32)
-#    CRON_SECRET   — any random string to protect the sweep endpoint
-
-# 4. Run migrations on production DB
-npx prisma migrate deploy
+# Runs standalone against an ephemeral PGlite PostgreSQL instance with all migrations applied,
+# OR against your own Postgres if DATABASE_URL is exported in the environment.
+npm test
 ```
 
-Vercel Cron (configured in `vercel.json`) will call `/api/cron/sweep` every minute to clean up expired holds.
+To verify TypeScript and production build:
+
+```bash
+npx tsc --noEmit
+npm run build
+```
+
+---
+
+## Deploy to Render
+
+1. Create a **PostgreSQL** database (Render Postgres or Neon) and copy the connection string.
+2. Create a new **Web Service** on [Render](https://render.com) connected to your GitHub repository:
+   - **Runtime:** Node
+   - **Build Command:**
+     ```bash
+     npm ci && npx prisma generate && npx prisma migrate deploy && npm run build
+     ```
+     *(If the database was previously initialized via `prisma db push` without migration history, run `npx prisma migrate resolve --applied 001_init` once before `npx prisma migrate deploy`.)*
+   - **Start Command:**
+     ```bash
+     npm start
+     ```
+3. Set these **Environment Variables** in Render:
+   - `DATABASE_URL` — PostgreSQL connection string (`?sslmode=require`)
+   - `JWT_SECRET` — random 32+ byte secret (`openssl rand -hex 32`)
+   - `CRON_SECRET` — random secret protecting `GET /api/cron/sweep` (`Authorization: Bearer <CRON_SECRET>`)
+   - `NODE_ENV` — `production`
+4. *(Optional)* Configure an external cron job (e.g., cron-job.org every minute) to hit `GET /api/cron/sweep` with header `Authorization: Bearer <CRON_SECRET>`. Even without a cron ping, every read and hold creation runs `sweepExpiredHolds()` lazily inside PostgreSQL.
 
 ---
 
@@ -158,72 +163,28 @@ Vercel Cron (configured in `vercel.json`) will call `/api/cron/sweep` every minu
 ### Auth
 | Method | Endpoint | Body | Description |
 |---|---|---|---|
-| POST | `/api/auth/signup` | `{email, password, name, role}` | Register |
-| POST | `/api/auth/login` | `{email, password}` | Login → JWT |
+| `POST` | `/api/auth/signup` | `{ email, password, name, role }` | Register (`USER` or `ORGANISER`) |
+| `POST` | `/api/auth/login` | `{ email, password }` | Login → JWT |
 
 ### Events
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
-| GET | `/api/events` | ✓ | List events with live availability |
-| POST | `/api/events` | ORGANISER | Create event |
-| GET | `/api/events/:id` | ✓ | Event detail with G5 stats |
+| `GET` | `/api/events` | ✓ | List events with live availability (after sweep) |
+| `POST` | `/api/events` | `ORGANISER` / `ADMIN` | Create event with fixed capacity |
+| `GET` | `/api/events/:id` | ✓ | Event detail with `RepeatableRead` G5 stats |
+| `DELETE` | `/api/events/:id` | Organiser owner / `ADMIN` | Delete event |
 
 ### Holds
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
-| POST | `/api/holds` | ✓ | Place hold (atomic decrement) |
-| GET | `/api/holds` | ✓ | My holds |
-| DELETE | `/api/holds/:id` | ✓ (owner) | Cancel hold |
+| `POST` | `/api/holds` | ✓ | Place hold on `1..N` seats (atomic decrement + insert tx) |
+| `GET` | `/api/holds` | ✓ | List signed-in user's holds |
+| `DELETE` | `/api/holds/:id` | ✓ (owner) | Cancel active hold & restore seats atomically |
 
 ### Bookings
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
-| POST | `/api/bookings` | ✓ | Confirm hold → booking (idempotent) |
-| GET | `/api/bookings` | ✓ | My bookings |
-| DELETE | `/api/bookings/:id` | ✓ (owner) | Cancel booking |
-
----
-
-## Environment Variables
-
-Create `.env.local`:
-
-```env
-DATABASE_URL="postgresql://user:pass@host/dbname?sslmode=require"
-JWT_SECRET="your-random-secret-here"
-CRON_SECRET="your-cron-secret-here"
-```
-
----
-
-## The Critical Code — G1 (No Oversell)
-
-The entire correctness of this system rests on one SQL statement:
-
-```ts
-// src/app/api/holds/route.ts
-const result = await prisma.$executeRaw`
-  UPDATE events
-  SET remaining = remaining - ${seats}, "updatedAt" = now()
-  WHERE id = ${eventId}
-    AND remaining >= ${seats}
-`;
-
-if (result === 0) {
-  // Seat was taken by a concurrent request — the WHERE clause failed
-  return err('Not enough seats available', 409);
-}
-```
-
-This is a **compare-and-swap** at the database level. Two concurrent requests for the last seat:
-- Request A: `remaining = 1`, decrements to 0 ✅
-- Request B: arrives nanoseconds later, `remaining = 0`, `0 >= 1` is false → rejected ✅
-
-No lock escalation, no serializable isolation needed, no application-level if-check.
-
----
-
-## Author
-
-Built as a solo submission for the SnovaSys hiring challenge.  
-See `PROMPTS.md` for a detailed log of AI usage and corrections.
+| `POST` | `/api/bookings` | ✓ (owner) | Confirm hold → booking (idempotent via `(userId, idempotencyKey)`) |
+| `GET` | `/api/bookings` | ✓ | List signed-in user's bookings |
+| `DELETE` | `/api/bookings/:id` | ✓ (owner) | Cancel confirmed booking & restore seats atomically |
+| `GET` | `/api/me` | ✓ | Profile + user's holds and bookings |
