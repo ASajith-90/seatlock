@@ -56,11 +56,12 @@ async function main() {
   ];
 
   for (const ev of events) {
+    const id = `seed-${ev.name.slice(0, 10).trim()}`;
     await prisma.event.upsert({
-      where: { id: `seed-${ev.name.slice(0, 10)}` },
+      where: { id },
       update: {},
       create: {
-        id: `seed-${ev.name.slice(0, 10)}`,
+        id,
         ...ev,
         remaining: ev.capacity,
         organiserId: organiser.id,
