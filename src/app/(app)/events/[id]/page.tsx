@@ -53,6 +53,7 @@ function CountdownTimer({ expiresAt }: { expiresAt: string }) {
 }
 
 export default function EventDetailPage({ params }: { params: { id: string } }) {
+  params = { id: decodeURIComponent(params.id) };
   const [event, setEvent] = useState<EventDetail | null>(null);
   const [hold, setHold] = useState<Hold | null>(null);
   const [seats, setSeats] = useState(1);
@@ -70,7 +71,7 @@ export default function EventDetailPage({ params }: { params: { id: string } }) 
 
   const fetchEvent = useCallback(async () => {
     const res = await fetch(`/api/events/${params.id}`, { headers: authHeader() });
-    if (!res.ok) return;
+    if (!res.ok) { setLoading(false); return; }
     const data = await res.json();
     setEvent(data.data);
     setLoading(false);
